@@ -473,7 +473,7 @@ func isIgnoredPredefinedMacroProbeOption(argument string) bool {
 		"-no-canonical-prefixes", "-Qunused-arguments",
 		"-fomit-frame-pointer", "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections",
 		"-fstack-usage", "-fno-stack-usage",
-        "-fdiagnostics-color", "-fno-diagnostics-color",
+		"-fdiagnostics-color", "-fno-diagnostics-color",
 		"-w", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-pedantic", "-pedantic-errors":
 		return true
 	}
