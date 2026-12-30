@@ -472,6 +472,8 @@ func isIgnoredPredefinedMacroProbeOption(argument string) bool {
 		"-pipe", "-v", "--verbose", "-###",
 		"-no-canonical-prefixes", "-Qunused-arguments",
 		"-fomit-frame-pointer", "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections",
+		"-fstack-usage", "-fno-stack-usage",
+        "-fdiagnostics-color", "-fno-diagnostics-color",
 		"-w", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-pedantic", "-pedantic-errors":
 		return true
 	}
@@ -486,6 +488,7 @@ func isIgnoredPredefinedMacroProbeOption(argument string) bool {
 		"-include", "--include", "-imacros", "--imacros", "-dependency-file", "--dependency-file",
 		"-T", "--script", "-serialize-diagnostics", "-idirafter", "-iprefix", "-iwithprefix", "-isystem", "-iquote",
 		"-g", "-save-temps", "-rtlib=", "-unwindlib=", "-fvisibility=",
+		"-fdiagnostics-color=",
 	} {
 		if strings.HasPrefix(argument, prefix) {
 			return true
