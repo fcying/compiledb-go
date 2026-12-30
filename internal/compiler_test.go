@@ -172,6 +172,7 @@ func TestPredefinedMacroProbeArgs(t *testing.T) {
 		"gcc", "-std=c11", "--target=test", "-undef", "-fopenmp", "-DORIGINAL=1", "-UOLD",
 		"-include", "config.h", "-includejoined.h", "-imacros=macros.h",
 		"-MD", "-MF", "main.d", "-o", "main.o", "-c",
+		"-fstack-usage", "-fdiagnostics-color=always",
 		"src/other.c", "src/main.c",
 	}
 	addArgs := []string{"-m32", "-DADDED=1"}
