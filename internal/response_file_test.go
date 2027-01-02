@@ -95,6 +95,34 @@ func TestExpandCompilerResponseFilesUsesCompilerWorkingDirectory(t *testing.T) {
 	}
 }
 
+func TestExpandCompilerResponseFilesResolvesSymlinkBeforeParent(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("requires Unix path resolution")
+	}
+	root := t.TempDir()
+	target := filepath.Join(root, "build", "debug")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "out")); err != nil {
+		t.Skipf("symlink is unavailable: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "args.rsp"), []byte("-DWRONG -c wrong.c"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "build", "args.rsp"), []byte("-DRIGHT -c main.c"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := newTestTool(t, Config{})
+	for _, filename := range []string{"out/../args.rsp", root + "/out/../args.rsp"} {
+		arguments := []string{"gcc", "@" + filename}
+		got, err := tool.expandCompilerResponseFiles(arguments, parseCompilerInvocation(arguments), root)
+		if err != nil || !slices.Equal(got, []string{"gcc", "-DRIGHT", "-c", "main.c"}) {
+			t.Fatalf("expand %q: got %v, error %v", filename, got, err)
+		}
+	}
+}
+
 func TestExpandCompilerResponseFilesRejectsInvalidFiles(t *testing.T) {
 	for name, setup := range map[string]func(*testing.T, string){
 		"missing": func(_ *testing.T, _ string) {},

@@ -633,6 +633,13 @@ func TestWriteJSONOverwriteSkipsExistingDatabase(t *testing.T) {
 	}
 }
 
+func TestLoadCompilationDatabasePropagatesStatError(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "invalid\x00name")
+	if _, err := loadCompilationDatabase(filename); err == nil || os.IsNotExist(err) {
+		t.Fatalf("invalid output path treated as a missing database: %v", err)
+	}
+}
+
 func TestWriteJSONTreatsInvalidDatabaseAsEmpty(t *testing.T) {
 	for name, contents := range map[string]string{
 		"empty":         "",
@@ -761,6 +768,55 @@ func TestWriteJSONStdoutUsesOnlyCurrentEntries(t *testing.T) {
 		t.Fatalf("expected one deduplicated current entry, got %#v", entries)
 	}
 	assertTestArgument(t, entries[0], 1, "-DTWO")
+}
+
+func TestWriteFileAtomicallyCanceledBeforeRename(t *testing.T) {
+	dir := t.TempDir()
+	filename := filepath.Join(dir, "compile_commands.json")
+	const original = `[{"directory":"/project","file":"old.c"}]`
+	err := os.WriteFile(filename, []byte(original), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = replaceFileAtomically(ctx, filename, []byte("[]\n"), 0o600, true)
+	if err != context.Canceled {
+		t.Fatalf("replace returned %v, want cancellation", err)
+	}
+	tool := newTestTool(t, Config{Overwrite: true})
+	tool.Context = ctx
+	tool.WriteJSON(filename, 0, nil)
+	if tool.StatusCode != contextExitCode(ctx) {
+		t.Fatalf("canceled output status: %d", tool.StatusCode)
+	}
+	got, err := os.ReadFile(filename)
+	if err != nil || string(got) != original {
+		t.Fatalf("canceled write changed database: %q, %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("canceled write left temporary files: %v, %v", entries, err)
+	}
+}
+
+func TestWriteFileAtomicallyCleansUpFailedRename(t *testing.T) {
+	dir := t.TempDir()
+	// A directory at the destination forces the final rename to fail
+	// after the temporary file has been written and closed.
+	target := filepath.Join(dir, "compile_commands.json")
+	err := os.Mkdir(target, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = replaceFileAtomically(t.Context(), target, []byte("[]\n"), 0o600, false)
+	if err == nil {
+		t.Fatal("expected replacement to fail")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(target) || !entries[0].IsDir() {
+		t.Fatalf("unexpected files after failed rename: %v, %v", entries, err)
+	}
 }
 
 func TestWriteJSONReplacesFileAtomically(t *testing.T) {

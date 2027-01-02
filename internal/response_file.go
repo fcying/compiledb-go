@@ -162,7 +162,7 @@ func (e *responseFileExpansion) expandFile(result *[]string, filename string, de
 	if err := e.tool.operationContext().Err(); err != nil {
 		return context.Cause(e.tool.operationContext())
 	}
-	trackedFilename := joinTrackedPath(e.workingDir, filename)
+	trackedFilename := joinProcessPath(e.workingDir, filename)
 	fail := func(reason string, offset int) error {
 		return &responseFileError{filename: trackedFilename, reason: reason, offset: offset}
 	}
@@ -176,8 +176,7 @@ func (e *responseFileExpansion) expandFile(result *[]string, filename string, de
 		return fail("path is not accessible on this host", -1)
 	}
 
-	hostFilename := filepath.FromSlash(trackedFilename)
-	file, err := openResponseFile(hostFilename)
+	file, err := openResponseFile(filepath.FromSlash(trackedFilename))
 	if err != nil {
 		return fail("cannot open file: "+responseFileIOError(err), -1)
 	}

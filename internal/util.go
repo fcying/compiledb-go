@@ -23,6 +23,21 @@ func strictSourceFile(filename string) error {
 	return nil
 }
 
+// joinProcessPath preserves POSIX parent components for paths interpreted by
+// the kernel. Unlike a shell's logical cd, link/.. can lead outside base.
+func joinProcessPath(base, child string) string {
+	if runtime.GOOS == "windows" || isExplicitWindowsAbsolutePath(base) || isExplicitWindowsAbsolutePath(child) {
+		return joinTrackedPath(base, child)
+	}
+	if strings.HasPrefix(child, "/") || base == "" {
+		return child
+	}
+	if child == "." || child == "" {
+		return base
+	}
+	return strings.TrimSuffix(base, "/") + "/" + strings.TrimPrefix(child, "./")
+}
+
 // slashPath converts a lexical path to the slash form used by existing
 // compilation database compatibility code. It does not clean the path.
 func slashPath(path string) string {

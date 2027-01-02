@@ -1257,6 +1257,83 @@ func TestBuiltCLITopLevelExitContracts(t *testing.T) {
 	}
 }
 
+func TestBuiltCLIDiscoveryFailures(t *testing.T) {
+	makeExecutable := requireGNUmake(t)
+	executable := buildTestCLI(t)
+	for name, test := range map[string]struct {
+		args    []string
+		flags   string
+		status  int
+		message string
+	}{
+		"missing operand":      {[]string{"make", "--cmd", makeExecutable, "-I"}, "", 2, "missing operand for -I"},
+		"missing flag operand": {[]string{"make", "--cmd", makeExecutable}, "MAKEFLAGS=-f", 2, "MAKEFLAGS: missing operand"},
+		"flag boundary":        {[]string{"make", "--cmd", makeExecutable}, "MAKEFLAGS=-f -- goal", 2, "MAKEFLAGS: missing operand for -f"},
+		"mixed boundary":       {[]string{"make", "--cmd", makeExecutable}, "GNUMAKEFLAGS=-k goal VAR=value --file -- other", 2, "GNUMAKEFLAGS: missing operand for --file"},
+		"missing long operand": {[]string{"make", "--cmd", makeExecutable}, "GNUMAKEFLAGS=--include-dir", 2, "GNUMAKEFLAGS: missing operand"},
+		"recursive boundary":   {[]string{"make", "--cmd", makeExecutable, "recursive"}, "", 2, "compiledb make proxy: invalid Make environment: MAKEFLAGS: missing operand for -f"},
+		"invalid regex":        {[]string{"--regex-file", "[", "make", "--cmd", makeExecutable}, "", 1, "invalid parser regex"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			project := t.TempDir()
+			makefile := "all:\n\tcc -c main.c\nrecursive:\n\tMAKEFLAGS='-f -- goal' $(MAKE) all\n"
+			err := os.WriteFile(filepath.Join(project, "Makefile"), []byte(makefile), 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(executable, append([]string{"--no-build", "--output", "-"}, test.args...)...)
+			cmd.Dir = project
+			cmd.Env = removeTestEnvironment(os.Environ(), encodingEnvVar, "MAKEFLAGS", "GNUMAKEFLAGS", "TMPDIR")
+			cmd.Env = append(cmd.Env, "TMPDIR="+project)
+			if test.flags != "" {
+				cmd.Env = append(cmd.Env, test.flags)
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err = cmd.Run()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != test.status || stdout.Len() != 0 || !strings.Contains(stderr.String(), test.message) {
+				t.Fatalf("exit=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+			}
+			proxies, err := filepath.Glob(filepath.Join(project, ".compiledb-make-proxy-*"))
+			if err != nil || len(proxies) != 0 {
+				t.Fatalf("discovery left proxies: %v, %v", proxies, err)
+			}
+		})
+	}
+}
+
+func TestBuiltCLIUnreadableDatabase(t *testing.T) {
+	project := t.TempDir()
+	output := filepath.Join(project, "compile_commands.json")
+	const previous = `[{"directory":"/project","file":"old.c","command":"cc -c old.c"}]`
+	err := os.WriteFile(output, []byte(previous), 0o200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = os.ReadFile(output)
+	if !os.IsPermission(err) {
+		t.Skip("cannot simulate read denial on this host")
+	}
+	cmd := exec.Command(buildTestCLI(t), "--no-strict", "-o", output)
+	cmd.Stdin = strings.NewReader("cc -c new.c\n")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err = cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || stdout.Len() != 0 || !strings.Contains(stderr.String(), output) {
+		t.Fatalf("exit=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	}
+	err = os.Chmod(output, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(output)
+	if err != nil || string(contents) != previous {
+		t.Fatalf("unreadable database overwritten: %q, %v", contents, err)
+	}
+}
+
 func TestBuiltCLIMakeRecursionEndToEnd(t *testing.T) {
 	makeExecutable := requireGNUmake(t)
 	if _, err := exec.LookPath("cc"); err != nil {

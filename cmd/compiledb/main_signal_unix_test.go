@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -77,6 +78,54 @@ func TestCompiledbAppSecondSignalForcesExit(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("second signal did not terminate helper")
+	}
+}
+
+func TestFirstSignalCancelsBlockedDiscoveryDiagnostics(t *testing.T) {
+	executable := buildTestCLI(t)
+	project := t.TempDir()
+	makeScript := filepath.Join(project, "make")
+	// The relay starts only after discovery exits. Read a single byte to
+	// synchronize with it, then leave stderr blocked during cancellation.
+	script := "#!/bin/sh\ndd if=/dev/zero bs=65536 count=64 >&2 2>/dev/null\n"
+	err := os.WriteFile(makeScript, []byte(script), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "--no-build", "make", "--cmd", makeScript)
+	cmd.Dir = project
+	cmd.Env = removeTestEnvironment(os.Environ(), encodingEnvVar, "MAKEFLAGS", "GNUMAKEFLAGS")
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = cmd.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first [1]byte
+	_, err = stderr.Read(first[:])
+	if err != nil || first[0] != 0 {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatalf("discovery stderr was not forwarded: %v, %v", first, err)
+	}
+	err = cmd.Process.Signal(syscall.SIGTERM)
+	if err != nil {
+		cancel()
+		_ = cmd.Wait()
+		t.Fatal(err)
+	}
+	err = cmd.Wait()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 128+int(syscall.SIGTERM) {
+		t.Fatalf("single SIGTERM did not cancel blocked discovery: %v", err)
+	}
+	_, err = os.Stat(filepath.Join(project, "compile_commands.json"))
+	if !os.IsNotExist(err) {
+		t.Fatalf("canceled discovery wrote output: %v", err)
 	}
 }
 

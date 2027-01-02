@@ -68,6 +68,18 @@ func TestParsePreservesContinuationShellSemantics(t *testing.T) {
 			lines:        []string{`gcc -DVALUE=foo\\`, `-c even.c`},
 			wantCommands: 0,
 		},
+		"escaped space at line end": {
+			lines:    []string{"gcc -c end.c -DVALUE=foo\\ "},
+			wantFile: "end.c", wantArgument: "-DVALUE=foo ", wantCommands: 1,
+		},
+		"escaped directory space before conditional": {
+			lines:    []string{`cd build\  && gcc -c dir.c -DTEST`},
+			wantFile: "dir.c", wantArgument: "-DTEST", wantCommands: 1,
+		},
+		"escaped space before separator": {
+			lines:    []string{`gcc -c before.c -DVALUE=foo\ ; echo done`},
+			wantFile: "before.c", wantArgument: "-DVALUE=foo ", wantCommands: 1,
+		},
 		"does not continue after trailing space": {
 			lines:        []string{"gcc -DVALUE=foo\\  ", `-c spaced.c`},
 			wantCommands: 0,
@@ -267,6 +279,68 @@ func TestParseExpandsBackticksBeforeInlineCD(t *testing.T) {
 	commands := readCompilerTestCommands(t, outputFile)
 	if len(commands) != 1 || commands[0].Directory != trackedPathToSlash(childDir) {
 		t.Fatalf("backtick-driven cd was not tracked: %#v", commands)
+	}
+}
+
+func TestParseDoubleQuotedApostropheBeforeBacktick(t *testing.T) {
+	project := t.TempDir()
+	dir := filepath.Join(project, "Bob's build")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.c"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(project, "compile_commands.json")
+	tool := newTestTool(t, Config{BuildDir: project, OutputFile: output, RegexCompile: RegexCompile, RegexFile: RegexFile})
+	tool.Parse([]string{"cd \"Bob's `printf build`\" && cc \"-DBOB=Bob's `printf value`\" -c main.c"})
+	commands := readCompilerTestCommands(t, output)
+	if len(commands) != 1 || commands[0].Directory != trackedPathToSlash(dir) ||
+		!slices.Contains(commands[0].Arguments, "-DBOB=Bob's value") {
+		t.Fatalf("apostrophe suppressed double-quoted substitution: %#v", commands)
+	}
+}
+
+func TestParseTracksPOSIXEscapedDirectories(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("requires POSIX paths")
+	}
+	project := t.TempDir()
+	dir := filepath.Join(project, "build(debug)")
+	err := os.Mkdir(dir, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"inline.c", "recursive.c"} {
+		err = os.WriteFile(filepath.Join(dir, file), nil, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for line, want := range map[string]string{
+		`make -f C:/tools/build.mk -C build\(debug\)`: "build(debug)",
+		`make --directory=build\[debug\]`:             "build[debug]",
+		`make -C 'build\(debug\)'`:                    `build\(debug\)`,
+	} {
+		if got, ok := makeCommandDirectory(line, project); !ok || got != filepath.Join(project, want) {
+			t.Fatalf("%q: got %q, want directory %q", line, got, want)
+		}
+	}
+	for _, noStrict := range []bool{false, true} {
+		output := filepath.Join(t.TempDir(), "compile_commands.json")
+		tool := newTestTool(t, Config{
+			BuildDir: project, OutputFile: output, RegexCompile: RegexCompile, RegexFile: RegexFile,
+			NoStrict: noStrict,
+		})
+		tool.Parse([]string{
+			`cd build\(debug\) && cc -c inline.c`,
+			`make -C build\(debug\)`,
+			`cc -c recursive.c`,
+		})
+		commands := readCompilerTestCommands(t, output)
+		if len(commands) != 2 || commands[0].Directory != trackedPathToSlash(dir) || commands[1].Directory != trackedPathToSlash(dir) {
+			t.Fatalf("NoStrict=%v: escaped cd or make directory was not tracked: %#v", noStrict, commands)
+		}
 	}
 }
 
@@ -639,6 +713,8 @@ func TestParseRejectsDynamicTrackedDirectories(t *testing.T) {
 		`make -C "$DIR"`,
 		`make -C sub "$TARGET"`,
 		`make -C sub *`,
+		`make -Csub*`,
+		`make -C sub[debug]`,
 		"gcc -c parent.c",
 	})
 
@@ -1893,13 +1969,15 @@ func TestParseDefaultSourceScanner(t *testing.T) {
 		"gcc -c startup.S",
 		"gcc -c one.c two.cpp",
 		"gcc -x c -c extensionless",
+		"clang -x objective-c main.m -framework Cocoa -weak_framework Optional",
+		"clang main.o -framework Library.c -weak_framework Other.mm",
 	})
 	commands := readCompilerTestCommands(t, outputFile)
 	files := make([]string, 0, len(commands))
 	for _, command := range commands {
 		files = append(files, command.File)
 	}
-	want := []string{"before.c", "upper.C", "startup.S", "one.c", "two.cpp", "extensionless"}
+	want := []string{"before.c", "upper.C", "startup.S", "one.c", "two.cpp", "extensionless", "main.m"}
 	if !slices.Equal(files, want) {
 		t.Fatalf("unexpected source entries:\nwant: %v\ngot:  %v", want, files)
 	}
@@ -1954,6 +2032,66 @@ func TestParseStrictRejectsSourceDirectory(t *testing.T) {
 	tool.Parse([]string{"gcc -c include.c"})
 	if commands := readCompilerTestCommands(t, outputFile); len(commands) != 0 {
 		t.Fatalf("source directory was accepted: %#v", commands)
+	}
+}
+
+func TestParseStrictSourceThroughSymlinkParent(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("requires POSIX path resolution")
+	}
+	root := t.TempDir()
+	build := filepath.Join(root, "build")
+	err := os.MkdirAll(filepath.Join(build, "debug"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.Symlink("build/debug", filepath.Join(root, "out"))
+	if err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	err = os.WriteFile(filepath.Join(build, "main.c"), nil, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := newTestTool(t, Config{
+		BuildDir: root, OutputFile: filepath.Join(root, "db.json"), RegexCompile: RegexCompile, RegexFile: RegexFile,
+	})
+	for _, test := range []struct {
+		lines []string
+		file  string
+	}{
+		{[]string{"cc -c out/../main.c"}, "out/../main.c"},
+		{[]string{"env -C out/.. cc -c main.c"}, "main.c"},
+		{[]string{"make -C out -C ..", "cc -c main.c"}, "main.c"},
+	} {
+		tool.Config.Overwrite = true
+		tool.Parse(test.lines)
+		commands := readCompilerTestCommands(t, tool.Config.OutputFile)
+		if len(commands) != 1 || commands[0].File != test.file || !slices.Equal(commands[0].Arguments, []string{"cc", "-c", test.file}) {
+			t.Fatalf("%q: lost source path through symlink: %#v", test.lines, commands)
+		}
+	}
+}
+
+func TestParseRebasesExecutablePathsForReplay(t *testing.T) {
+	root := t.TempDir()
+	tool := newTestTool(t, Config{
+		BuildDir: root, OutputFile: filepath.Join(root, "db.json"), RegexCompile: RegexCompile, RegexFile: RegexFile, NoStrict: true,
+	})
+	tool.Parse([]string{
+		"./toolchain/clang -working-directory src -c main.c",
+		"./bin/ccache prefix_command=dir/tool ./toolchain/clang -working-directory=src -c wrapped.c",
+		"clang -working-directory src -c plain.c",
+		"./toolchain/clang -c unchanged.c",
+	})
+	commands := readCompilerTestCommands(t, tool.Config.OutputFile)
+	driver := filepath.ToSlash(filepath.Join(root, "toolchain", "clang"))
+	wrapper := filepath.ToSlash(filepath.Join(root, "bin", "ccache"))
+	if len(commands) != 4 || commands[0].Directory != filepath.ToSlash(filepath.Join(root, "src")) ||
+		commands[0].Arguments[0] != driver || commands[1].Arguments[0] != wrapper ||
+		commands[1].Arguments[1] != "prefix_command=dir/tool" || commands[1].Arguments[2] != driver ||
+		commands[2].Arguments[0] != "clang" || commands[3].Arguments[0] != "./toolchain/clang" {
+		t.Fatalf("unexpected executable paths: %#v", commands)
 	}
 }
 
@@ -2606,6 +2744,7 @@ func TestMakeCommandDirectory(t *testing.T) {
 		"Windows UNC":      {line: `make -C "\\server\share\build"`, base: "/project", want: "//server/share/build"},
 		"unquoted UNC":     {line: `make -C \\server\share\build`, base: "/project", want: "//server/share/build"},
 		"relative Windows": {line: `mingw32-make -C sub\dir`, base: "/project", want: "/project/sub/dir"},
+		"attached Windows": {line: `make -CC:\build -C sub\dir`, base: "/project", want: "C:/build/sub/dir"},
 		"drive relative":   {line: `mingw32-make -C C:sub\dir`, base: "C:/project", want: "C:/project/sub/dir"},
 		"POSIX colon":      {line: `make -C 1:a`, base: "/project", want: "/project/1:a"},
 	} {
@@ -2718,6 +2857,7 @@ func TestParseTracksMakeDirectoryWithDynamicTargets(t *testing.T) {
 	}{
 		{line: `make -C sub -- "$TARGET"`, want: "sub"},
 		{line: `make -C sub target*`, want: "sub"},
+		{line: `make -C "build[debug]"`, want: "build[debug]"},
 		{line: `make -Csub --directory=child -- "$TARGET"`, want: "sub/child"},
 		{line: `make -C sub -f -Cevil`, want: "sub"},
 		{line: `make -I -Cfake -C sub`, want: "sub"},

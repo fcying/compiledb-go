@@ -376,10 +376,190 @@ func TestMakeWrapForcesSerializedDirectoryAwareDryRun(t *testing.T) {
 
 func TestDiscoveryMakeArgumentsPreserveOptionOperands(t *testing.T) {
 	arguments := []string{"-C", "-qdir", "-f", "-", "-EX=cc -c test.c", "-Otarget", "--dir", "-qdir", "-p", "--print-data-base", "--ques", "--tou", "--no-print-directory"}
-	got := discoveryMakeArguments(arguments)
+	got, err := discoveryMakeArguments(arguments)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{"-C", "-qdir", "-f", "-", "-EX=cc -c test.c", "-Otarget", "--dir", "-qdir", "-Bnkw", "-j1", "--print-directory"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("Make option operands were changed:\nwant: %v\ngot:  %v", want, got)
+	}
+}
+
+func TestDiscoveryMakeOperandBoundaries(t *testing.T) {
+	for _, option := range []string{"-I", "-kI", "--include-dir", "-W", "--what-if"} {
+		args, err := discoveryMakeArguments([]string{option, "--", "--", "-q"})
+		want := []string{option, "--", "-Bnkw", "-j1", "--print-directory", "--", "-q"}
+		if err != nil || !slices.Equal(args, want) {
+			t.Fatalf("%s: discovery changed operand or goal: %q, %v", option, args, err)
+		}
+		_, err = discoveryMakeArguments([]string{option})
+		if err == nil {
+			t.Fatalf("accepted %s without an operand", option)
+		}
+	}
+}
+
+func TestMakeExecutableThroughSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX symlinks and executable scripts")
+	}
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	err := os.MkdirAll(filepath.Join(bin, "sub"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.Symlink("bin/sub", filepath.Join(root, "link"))
+	if err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	err = os.WriteFile(filepath.Join(bin, "make"), []byte("#!/bin/sh\necho 'cc -c right.c'\n"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "link/..")
+	for _, executable := range []string{"link/../make", "make"} {
+		tool := newTestTool(t, Config{
+			BuildDir: root, OutputFile: filepath.Join(root, "db.json"), Overwrite: true,
+			MakeCommand: executable, NoBuild: true, NoStrict: true, RegexCompile: RegexCompile, RegexFile: RegexFile,
+		})
+		tool.MakeWrap(nil)
+		if tool.StatusCode != 0 {
+			t.Fatalf("%q: Make failed with status %d", executable, tool.StatusCode)
+		}
+		entries := readCompilerTestCommands(t, tool.Config.OutputFile)
+		if len(entries) != 1 || entries[0].File != "right.c" {
+			t.Fatalf("%q: wrong Make output: %#v", executable, entries)
+		}
+	}
+}
+
+func TestMakeWrapDryRunWithClearedRecursiveFlags(t *testing.T) {
+	makeExecutable := requireGNUmake(t)
+	project := t.TempDir()
+	child := filepath.Join(project, "child")
+	err := os.Mkdir(child, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentRecipe := "all:\n\t@touch built\n\tMAKEFLAGS= $(MAKE) -j4 -C child\n"
+	// The real build may already have produced the target. Without -B the
+	// child would print no compile command when MAKEFLAGS is cleared.
+	childRecipe := "child.o:\n\t@touch built\n\tcc -c child.c\n"
+	err = os.WriteFile(filepath.Join(child, "child.o"), nil, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.WriteFile(filepath.Join(project, "Makefile"), []byte(parentRecipe), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.WriteFile(filepath.Join(child, "Makefile"), []byte(childRecipe), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := newTestTool(t, Config{
+		MakeCommand: makeExecutable, BuildDir: project, NoBuild: true, NoStrict: true,
+		RegexCompile: RegexCompile, RegexFile: RegexFile, OutputFile: filepath.Join(project, "db.json"),
+	})
+	tool.MakeWrap([]string{"-I", "--", "all"})
+	for _, dir := range []string{project, child} {
+		_, err := os.Stat(filepath.Join(dir, "built"))
+		if !os.IsNotExist(err) {
+			t.Fatalf("discovery ran a recipe in %s: %v", dir, err)
+		}
+	}
+	commands := readCompilerTestCommands(t, tool.Config.OutputFile)
+	if tool.StatusCode != 0 || len(commands) != 1 || commands[0].File != "child.c" {
+		t.Fatalf("missing child compilation: status=%d commands=%#v", tool.StatusCode, commands)
+	}
+}
+
+func TestMakeWrapRecursiveModesDoNotTouchTargets(t *testing.T) {
+	makeExecutable := requireGNUmake(t)
+	modes := []string{"-t", "-q", "--touch", "--question", "-kqt"}
+	for prefix, options := range map[string][]string{
+		"":                             modes,
+		"MAKEFLAGS= ":                  modes,
+		"MAKEFLAGS=t ":                 {"", "-q"},
+		"GNUMAKEFLAGS=-q ":             {"", "-t"},
+		"MAKEFLAGS=t GNUMAKEFLAGS=-q ": {""},
+	} {
+		for _, flags := range options {
+			t.Run(prefix+flags, func(t *testing.T) {
+				project := t.TempDir()
+				child := filepath.Join(project, "child")
+				err := os.Mkdir(child, 0o755)
+				if err != nil {
+					t.Fatal(err)
+				}
+				parent := "all:\n\t" + prefix + "$(MAKE) " + flags + " -C child\n"
+				recipe := "result.o: force\n\tcc -c child.c -o result.o\n.PHONY: force\nforce:\n"
+				target := filepath.Join(child, "result.o")
+				for file, contents := range map[string]string{
+					filepath.Join(project, "Makefile"): parent,
+					filepath.Join(child, "Makefile"):   recipe,
+					target:                             "original",
+				} {
+					err = os.WriteFile(file, []byte(contents), 0o644)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				old := time.Unix(946684800, 0)
+				err = os.Chtimes(target, old, old)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tool := newTestTool(t, Config{
+					MakeCommand: makeExecutable, BuildDir: project, NoBuild: true, NoStrict: true,
+					RegexCompile: RegexCompile, RegexFile: RegexFile, OutputFile: filepath.Join(project, "db.json"),
+				})
+				tool.MakeWrap(nil)
+				info, err := os.Stat(target)
+				if err != nil || !info.ModTime().Equal(old) {
+					t.Fatalf("discovery touched target: %v, %v", info, err)
+				}
+				data, err := os.ReadFile(target)
+				if err != nil || string(data) != "original" {
+					t.Fatalf("discovery changed target: %q, %v", data, err)
+				}
+				commands := readCompilerTestCommands(t, tool.Config.OutputFile)
+				if tool.StatusCode != 0 || len(commands) != 1 || commands[0].File != "child.c" {
+					t.Fatalf("missing compilation: status=%d commands=%#v", tool.StatusCode, commands)
+				}
+			})
+		}
+	}
+}
+
+func TestMakeWrapLocaleOnlyChangesDuringDiscovery(t *testing.T) {
+	project := t.TempDir()
+	t.Setenv("LC_ALL", "POSIX")
+	script := filepath.Join(project, "make")
+	contents := `#!/bin/sh
+case " $* " in
+  *" -Bnkw "*)
+    [ "$LC_ALL" = C ] || exit 8
+    echo "make: Entering directory '$PWD/sub'"
+    echo 'cc -c main.c'
+    ;;
+  *) [ "$LC_ALL" = POSIX ] || exit 9 ;;
+esac
+`
+	err := os.WriteFile(script, []byte(contents), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := newTestTool(t, Config{
+		MakeCommand: script, BuildDir: project, NoStrict: true, OutputFile: filepath.Join(project, "db.json"),
+		RegexCompile: RegexCompile, RegexFile: RegexFile,
+	})
+	tool.MakeWrap(nil)
+	commands := readCompilerTestCommands(t, tool.Config.OutputFile)
+	if tool.StatusCode != 0 || len(commands) != 1 || !strings.HasSuffix(commands[0].Directory, "/sub") {
+		t.Fatalf("invalid locale or directory tracking: status=%d commands=%#v", tool.StatusCode, commands)
 	}
 }
 
@@ -389,7 +569,10 @@ func TestDiscoveryMakeEnvironmentRemovesConflictingModes(t *testing.T) {
 		"MAKEFLAGS=qp --no-print-directory --include-dir=/tmp/path\\ with\\ space FOO=$$(BAR)",
 		"GNUMAKEFLAGS=tp --warn-undefined-variables",
 	}
-	got := discoveryMakeEnvironment(environment)
+	got, err := discoveryMakeEnvironment(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		"PATH=/usr/bin",
 		"MAKEFLAGS=--include-dir=/tmp/path\\ with\\ space FOO=$$(BAR)",
@@ -405,7 +588,10 @@ func TestDiscoveryMakeEnvironmentPreservesQuotesAndTargetBoundary(t *testing.T) 
 		"MAKEFLAGS=-f - FOO='x",
 		"GNUMAKEFLAGS=p goal",
 	}
-	got := discoveryMakeEnvironment(environment)
+	got, err := discoveryMakeEnvironment(environment)
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		"MAKEFLAGS=-f - FOO='x",
 		"GNUMAKEFLAGS=-- goal",
@@ -419,10 +605,35 @@ func TestDiscoveryMakeEnvironmentPreservesQuotesAndTargetBoundary(t *testing.T) 
 }
 
 func TestDiscoveryMakeEnvironmentAddsBoundaryAfterAssignments(t *testing.T) {
-	got := discoveryMakeEnvironment([]string{"MAKEFLAGS=p FOO=value goal"})
+	got, err := discoveryMakeEnvironment([]string{"MAKEFLAGS=p FOO=value goal"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{"MAKEFLAGS=FOO=value -- goal"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("Make target boundary was lost:\nwant: %v\ngot:  %v", want, got)
+	}
+}
+
+func TestDiscoveryMakeEnvironmentOperandBoundaries(t *testing.T) {
+	for _, name := range []string{"MAKEFLAGS", "GNUMAKEFLAGS"} {
+		for _, flags := range []string{"-f -- goal", "-k goal VAR=value -tf -- other", "-j 2 --include-dir -- VAR=value goal"} {
+			_, err := discoveryMakeEnvironment([]string{name + "=" + flags})
+			if err == nil || !strings.Contains(err.Error(), name+": missing operand") {
+				t.Fatalf("%s=%s: expected missing operand, got %v", name, flags, err)
+			}
+		}
+		for flags, want := range map[string]string{
+			"-k goal -f config.mk VAR=value -- -q": "-k -f config.mk VAR=value -- goal -q",
+			"-f-- goal VAR=value":                  "-f-- VAR=value -- goal",
+			"--file=-- VAR=value -- -f -- goal":    "--file=-- VAR=value -- -f -- goal",
+			"-I VAR=value -t -- goal":              "-I VAR=value -- goal",
+		} {
+			got, err := discoveryMakeEnvironment([]string{name + "=" + flags})
+			if err != nil || !slices.Equal(got, []string{name + "=" + want}) {
+				t.Fatalf("%s=%s: want %q, got %q, %v", name, flags, want, got, err)
+			}
+		}
 	}
 }
 
@@ -432,10 +643,13 @@ func TestDiscoveryMakeEnvironmentMovesOptionsBeforeGoals(t *testing.T) {
 	if !jobsOperand || !loadOperand {
 		t.Fatalf("separated numeric Make option operands were not recognized: jobs=%v load=%v", jobsOperand, loadOperand)
 	}
-	got := discoveryMakeEnvironment([]string{
+	got, err := discoveryMakeEnvironment([]string{
 		"MAKEFLAGS=p goal -k -j 8 --load-average 2.5",
 		"GNUMAKEFLAGS=p goal -f - --jobs 4 -l 1",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		"MAKEFLAGS=-k -j 8 --load-average 2.5 -- goal",
 		"GNUMAKEFLAGS=-f - --jobs 4 -l 1 -- goal",
@@ -988,33 +1202,45 @@ func TestRecursiveMakeArgumentsForceDirectoryMarkers(t *testing.T) {
 		arguments []string
 		want      []string
 	}{
+		"recursive mode flags and operands": {
+			arguments: []string{"-tkq", "--tou", "--ques", "-f", "-t", "-Cqt", "OPT=-q", "--", "-q"},
+			want:      []string{"--print-directory", "-Bn", "-k", "-f", "-t", "-Cqt", "OPT=-q", "-j1", "--", "-q"},
+		},
 		"remove full option": {
 			arguments: []string{"--no-print-directory", "-C", "child", "all"},
-			want:      []string{"--print-directory", "-C", "child", "all"},
+			want:      []string{"--print-directory", "-Bn", "-C", "child", "all", "-j1"},
 		},
 		"remove abbreviation": {
 			arguments: []string{"--no-print-dir", "all"},
-			want:      []string{"--print-directory", "all"},
+			want:      []string{"--print-directory", "-Bn", "all", "-j1"},
 		},
 		"preserve assignment": {
 			arguments: []string{"VALUE=--no-print-directory", "all"},
-			want:      []string{"--print-directory", "VALUE=--no-print-directory", "all"},
+			want:      []string{"--print-directory", "-Bn", "VALUE=--no-print-directory", "all", "-j1"},
 		},
 		"preserve invalid attached value": {
 			arguments: []string{"--no-print-directory=value", "all"},
-			want:      []string{"--print-directory", "--no-print-directory=value", "all"},
+			want:      []string{"--print-directory", "-Bn", "--no-print-directory=value", "all", "-j1"},
 		},
 		"preserve option operand": {
 			arguments: []string{"-f", "--no-print-directory", "all"},
-			want:      []string{"--print-directory", "-f", "--no-print-directory", "all"},
+			want:      []string{"--print-directory", "-Bn", "-f", "--no-print-directory", "all", "-j1"},
 		},
 		"preserve goal after terminator": {
 			arguments: []string{"--", "--no-print-directory"},
-			want:      []string{"--print-directory", "--", "--no-print-directory"},
+			want:      []string{"--print-directory", "-Bn", "-j1", "--", "--no-print-directory"},
+		},
+		"missing operand": {
+			arguments: []string{"-I"},
+			want:      []string{"--print-directory", "-Bn", "-I"},
+		},
+		"override parallelism before terminator": {
+			arguments: []string{"-j4", "--", "goal"},
+			want:      []string{"--print-directory", "-Bn", "-j4", "-j1", "--", "goal"},
 		},
 		"terminator used as operand": {
 			arguments: []string{"-f", "--", "all"},
-			want:      []string{"--print-directory", "-f", "--", "all"},
+			want:      []string{"--print-directory", "-Bn", "-f", "--", "all", "-j1"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -1514,10 +1740,16 @@ esac
 		NoStrict:     true,
 		Encoding:     EncodingRaw,
 	})
-	tool.MakeWrap([]string{"-f", "-"})
-	commands := readCompilerTestCommands(t, outputFile)
-	if tool.StatusCode != 0 || len(commands) != 1 || commands[0].File != "stdin.c" {
-		t.Fatalf("stdin Makefile was not provided independently: status=%d commands=%#v", tool.StatusCode, commands)
+	for _, args := range [][]string{{"-f", "-"}, {"-fbase.mk", "-f", "-"}, {"--file=base.mk", "-f-"}} {
+		_, err = stdin.Seek(0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool.MakeWrap(args)
+		commands := readCompilerTestCommands(t, outputFile)
+		if tool.StatusCode != 0 || len(commands) != 1 || commands[0].File != "stdin.c" {
+			t.Fatalf("%q: stdin Makefile was not provided independently: status=%d commands=%#v", args, tool.StatusCode, commands)
+		}
 	}
 }
 

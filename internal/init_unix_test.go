@@ -49,6 +49,95 @@ func TestStrictSourceFileAcceptsOnlyRegularFiles(t *testing.T) {
 	}
 }
 
+func TestWriteJSONRequiresReadableDatabaseUnlessOverwriting(t *testing.T) {
+	outputFile := filepath.Join(t.TempDir(), "compile_commands.json")
+	const original = `[{"directory":"/project","file":"old.c"}]`
+	if err := os.WriteFile(outputFile, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(outputFile, 0o200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(outputFile); err == nil {
+		t.Skip("current user can read write-only files")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+
+	tool := newTestTool(t, Config{OutputFile: outputFile, NoStrict: true})
+	var exitCode int
+	tool.Logger.ExitFunc = func(code int) { exitCode = code }
+	commands := []Command{{Directory: "/project", File: "new.c"}}
+	tool.WriteJSON(outputFile, len(commands), &commands)
+	if exitCode != 1 {
+		t.Fatalf("unreadable database did not stop the merge: exit code %d", exitCode)
+	}
+	if err := os.Chmod(outputFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(outputFile); err != nil || string(got) != original {
+		t.Fatalf("unreadable database changed: %q, err=%v", got, err)
+	}
+
+	if err := os.Chmod(outputFile, 0o200); err != nil {
+		t.Fatal(err)
+	}
+	tool.Config.Overwrite = true
+	exitCode = 0
+	tool.WriteJSON(outputFile, len(commands), &commands)
+	if exitCode != 0 {
+		t.Fatalf("overwrite failed with exit code %d", exitCode)
+	}
+	if err := os.Chmod(outputFile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readTestDatabase(t, outputFile); len(got) != 1 || got[0]["file"] != "new.c" {
+		t.Fatalf("unexpected overwritten database: %#v", got)
+	}
+}
+
+func TestWriteFileAtomicallyPreservesDatabaseOnTempWriteFailure(t *testing.T) {
+	// Limit writes only in a subprocess, including when the test runs as root.
+	const helper = "COMPILEDB_TEST_ATOMIC_WRITE_LIMIT"
+	if pid, err := strconv.Atoi(os.Getenv(helper)); err != nil || pid != os.Getppid() {
+		t.Setenv(helper, strconv.Itoa(os.Getpid()))
+		cmd := exec.Command(os.Args[0], "-test.run=^TestWriteFileAtomicallyPreservesDatabaseOnTempWriteFailure$")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("limited write helper failed: %v\n%s", err, out)
+		}
+		return
+	}
+
+	dir := t.TempDir()
+	outputFile := filepath.Join(dir, "compile_commands.json")
+	const original = "old database\n"
+	if err := os.WriteFile(outputFile, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var limit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	limited := limit
+	limited.Cur = 1
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limited); err != nil {
+		t.Fatal(err)
+	}
+	err := writeFileAtomically(t.Context(), outputFile, []byte("new database\n"))
+	if restoreErr := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+	if err == nil {
+		t.Fatal("oversized write unexpectedly succeeded")
+	}
+	if got, err := os.ReadFile(outputFile); err != nil || string(got) != original {
+		t.Fatalf("failed write damaged database: %q, err=%v", got, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("failed write left temporary files: %v, err=%v", entries, err)
+	}
+}
+
 func TestWriteFileAtomicallyRejectsNonRegularTarget(t *testing.T) {
 	tmpDir := t.TempDir()
 	outputFile := filepath.Join(tmpDir, "compile_commands.json")
@@ -56,7 +145,7 @@ func TestWriteFileAtomicallyRejectsNonRegularTarget(t *testing.T) {
 		t.Fatalf("create output FIFO failed: %v", err)
 	}
 
-	err := writeFileAtomically(outputFile, []byte("[]\n"))
+	err := writeFileAtomically(t.Context(), outputFile, []byte("[]\n"))
 	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("non-regular output was not rejected: %v", err)
 	}
@@ -432,7 +521,11 @@ func TestCreateDiscoveryMakeProxyFallsBackAfterCandidateFailure(t *testing.T) {
 func TestMakeProxyDelegatesToSelectedExecutable(t *testing.T) {
 	selectedMake := filepath.Join(t.TempDir(), "selected-make")
 	outputFile := filepath.Join(t.TempDir(), "invocation")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" > \"$COMPILEDB_TEST_MAKE_PROXY_OUTPUT\"\n"
+	script := `#!/bin/sh
+[ "$MAKEFLAGS" = '-k -- KEEP=1' ] || exit 8
+[ -z "$GNUMAKEFLAGS" ] || exit 9
+printf '%s\n' "$0" "$@" > "$COMPILEDB_TEST_MAKE_PROXY_OUTPUT"
+`
 	if err := os.WriteFile(selectedMake, []byte(script), 0o700); err != nil {
 		t.Fatalf("write selected Make executable failed: %v", err)
 	}
@@ -443,7 +536,8 @@ func TestMakeProxyDelegatesToSelectedExecutable(t *testing.T) {
 	defer cleanup()
 
 	command := exec.Command(proxyPath, "--no-print-directory", "goal")
-	command.Env = append(os.Environ(), "COMPILEDB_TEST_MAKE_PROXY_OUTPUT="+outputFile)
+	command.Env = append(makeTestEnvironment(), "COMPILEDB_TEST_MAKE_PROXY_OUTPUT="+outputFile,
+		"MAKEFLAGS=tk -- KEEP=1", "GNUMAKEFLAGS=-q")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("run Make proxy failed: %v: %s", err, output)
 	}
@@ -452,7 +546,7 @@ func TestMakeProxyDelegatesToSelectedExecutable(t *testing.T) {
 		t.Fatalf("read delegated invocation failed: %v", err)
 	}
 	arguments := strings.Split(strings.TrimSpace(string(contents)), "\n")
-	if len(arguments) != 3 || arguments[0] != selectedMake || arguments[1] != "--print-directory" || arguments[2] != "goal" {
+	if !slices.Equal(arguments, []string{selectedMake, "--print-directory", "-Bn", "goal", "-j1"}) {
 		t.Fatalf("proxy did not delegate to the selected Make: %#v", arguments)
 	}
 }
@@ -479,7 +573,7 @@ func TestMakeProxyCheckArgumentIsDelegatedAfterCreation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read delegated invocation failed: %v", err)
 	}
-	want := "--print-directory\n" + makeProxyCheckArgument + "\n"
+	want := "--print-directory\n-Bn\n" + makeProxyCheckArgument + "\n-j1\n"
 	if string(contents) != want {
 		t.Fatalf("proxy check argument was not delegated: want %q, got %q", want, contents)
 	}

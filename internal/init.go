@@ -224,22 +224,28 @@ func resolveLegacyCompilationDatabasePath(entry compilationDatabaseEntry, buildD
 	return "", false
 }
 
-func loadCompilationDatabase(filename string) []json.RawMessage {
+func loadCompilationDatabase(filename string) ([]json.RawMessage, error) {
 	info, err := os.Stat(filename)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("output %q is not a regular file", filename)
 	}
 	data, err := os.ReadFile(filename)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
 	var entries []json.RawMessage
 	if err := json.Unmarshal(data, &entries); err != nil {
-		return nil
+		return nil, nil
 	}
 
-	return entries
+	return entries, nil
 }
 
 func mergeCompilationDatabase(entries []json.RawMessage, strict bool, buildDir string) []json.RawMessage {
@@ -336,19 +342,7 @@ func createAtomicTempFile(directory string, mode os.FileMode) (*os.File, error) 
 	return nil, &os.PathError{Op: "open", Path: prefix + "*", Err: os.ErrExist}
 }
 
-func writeFileInPlace(filename string, data []byte, mode os.FileMode) error {
-	outfile, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := outfile.Write(data); err != nil {
-		_ = outfile.Close()
-		return err
-	}
-	return outfile.Close()
-}
-
-func replaceFileAtomically(filename string, data []byte, mode os.FileMode, targetExists bool) error {
+func replaceFileAtomically(ctx context.Context, filename string, data []byte, mode os.FileMode, targetExists bool) error {
 	outfile, err := createAtomicTempFile(filepath.Dir(filename), mode)
 	if err != nil {
 		return err
@@ -369,10 +363,16 @@ func replaceFileAtomically(filename string, data []byte, mode os.FileMode, targe
 	if err := outfile.Close(); err != nil {
 		return err
 	}
+	// Rename is the commit point. Cancellation before it discards only the temporary file.
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	// Never fall back to an in-place write: a short write or failed
+	// truncation could corrupt the existing database.
 	return os.Rename(temporaryFilename, filename)
 }
 
-func writeFileAtomically(filename string, data []byte) error {
+func writeFileAtomically(ctx context.Context, filename string, data []byte) error {
 	filename, err := resolveOutputFilename(filename)
 	if err != nil {
 		return err
@@ -390,17 +390,15 @@ func writeFileAtomically(filename string, data []byte) error {
 		return statErr
 	}
 
-	atomicErr := replaceFileAtomically(filename, data, mode, targetExists)
-	if atomicErr == nil {
-		return nil
-	}
-	if fallbackErr := writeFileInPlace(filename, data, mode); fallbackErr != nil {
-		return fmt.Errorf("atomic replace failed (%v), then in-place write failed: %w", atomicErr, fallbackErr)
-	}
-	return nil
+	return replaceFileAtomically(ctx, filename, data, mode, targetExists)
 }
 
 func (t *Tool) WriteJSON(filename string, _ int, data *[]Command) {
+	ctx := t.operationContext()
+	if ctx.Err() != nil {
+		t.StatusCode = contextExitCode(ctx)
+		return
+	}
 	payload := []Command{}
 	if data != nil && *data != nil {
 		payload = *data
@@ -436,7 +434,12 @@ func (t *Tool) WriteJSON(filename string, _ int, data *[]Command) {
 	}
 
 	if !t.Config.Overwrite {
-		entries = append(loadCompilationDatabase(filename), entries...)
+		existing, err := loadCompilationDatabase(filename)
+		if err != nil {
+			t.Logger.Fatalf("write %v failed! err:%v", filename, err)
+			return
+		}
+		entries = append(existing, entries...)
 	}
 	entries = mergeCompilationDatabase(entries, !t.Config.NoStrict, t.compilationDatabaseBuildDir())
 
@@ -446,12 +449,22 @@ func (t *Tool) WriteJSON(filename string, _ int, data *[]Command) {
 	}
 	jsonData = append(jsonData, '\n')
 
+	if ctx.Err() != nil {
+		t.StatusCode = contextExitCode(ctx)
+		return
+	}
 	if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
 		t.Logger.Fatalf("create directory %v failed! err:%v", filepath.Dir(filename), err)
 	}
 
-	if err := writeFileAtomically(filename, jsonData); err != nil {
+	err = writeFileAtomically(ctx, filename, jsonData)
+	if err != nil {
+		if ctx.Err() != nil {
+			t.StatusCode = contextExitCode(ctx)
+			return
+		}
 		t.Logger.Fatalf("write %v failed! err:%v", filename, err)
+		return
 	}
 	t.Logger.Infof("write %d entries to %s", len(entries), filename)
 }

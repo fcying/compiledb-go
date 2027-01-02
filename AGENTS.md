@@ -7,6 +7,12 @@
 - `internal/parser.go` parses build logs and writes compilation entries. `internal/make_wrap.go` wraps GNU Make. `internal/util.go` owns path, encoding, stream, and shell-argument helpers.
 - Keep changes surgical. Do not redesign parser regexes, command output shape, exit semantics, or Make wrapping while fixing an unrelated issue.
 
+## Branch Workflow
+
+- Develop locally on the existing `dev` branch. Do not create a separate branch for each task.
+- Integrate changes into `main` through a pull request from `dev`. Do not commit directly to `main`.
+- Only commit, push, open a pull request, or merge when explicitly requested.
+
 ## Parser And Make Wrapper Contracts
 
 - Parser behavior depends on working-directory tracking. It follows Make enter/leave messages, `make -C`, and inline `cd`. Parsing a file starts relative to that log file's directory; `--parse -` reads stdin and starts at the current working directory.

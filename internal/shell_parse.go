@@ -249,7 +249,7 @@ func trackableMakeDirectoryArguments(arguments []*syntax.Word) bool {
 				}
 			}
 		} else if spec.directory {
-			if !trackableStaticMakeDirectory(spec.inlineValue) {
+			if !trackableShellPathWord(arguments[i]) || !trackableStaticMakeDirectory(spec.inlineValue) {
 				return false
 			}
 		}
@@ -274,7 +274,7 @@ func trackableMakeDirectoryWord(word *syntax.Word) bool {
 }
 
 func trackableStaticMakeDirectory(value string) bool {
-	return value != "" && !strings.HasPrefix(value, "~") && !strings.ContainsAny(value, "*?[")
+	return value != "" && !strings.HasPrefix(value, "~")
 }
 
 func staticShellWord(word *syntax.Word) (string, bool) {
@@ -475,7 +475,7 @@ func shellCommandText(command *syntax.CallExpr, source string) (string, bool) {
 	if start < 0 || end < start || end > len(source) {
 		return "", false
 	}
-	return strings.TrimSpace(source[start:end]), true
+	return source[start:end], true
 }
 
 func shellStatusSetFromStatus(status shellCommandStatus) shellStatusSet {
@@ -557,7 +557,9 @@ func shellDiagnosticSegments(source string) []string {
 		}
 		switch character {
 		case '\'':
-			quote = character
+			if quote == 0 {
+				quote = character
+			}
 		case '"':
 			if quote == character {
 				quote = 0

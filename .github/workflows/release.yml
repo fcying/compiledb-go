@@ -12,6 +12,11 @@ defaults:
 
 jobs:
   prepare:
+    # Push CI already builds this repository's dev branch and updates the release draft.
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      github.head_ref != 'dev' || github.base_ref != 'main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -143,8 +148,8 @@ jobs:
           go-version: stable
 
 
-      - name: Test Make proxy and process paths
-        run: go test ./internal -run '^(TestMakeProxy.*|TestProcessWindows(CancelsJobTree|StartFailureDoesNotRetainJob|StopStartedProcessWaitsAfterKillError|AssignmentFailureFallsBackToLeader|ResumeFailureCleansState|ResumeTerminationFailureFallsBackToLeader|CancelsOutputProcesses))$' -count=1
+      - name: Test Make proxy, process paths and atomic output
+        run: go test ./internal -run '^(TestWriteFileAtomically.*|TestMakeProxy.*|TestProcessWindows(CancelsJobTree|StartFailureDoesNotRetainJob|StopStartedProcessWaitsAfterKillError|AssignmentFailureFallsBackToLeader|ResumeFailureCleansState|ResumeTerminationFailureFallsBackToLeader|CancelsOutputProcesses))$' -count=1
 
       - name: Build and smoke test
         run: |
