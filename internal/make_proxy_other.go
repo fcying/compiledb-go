@@ -2,6 +2,6 @@
 
 package internal
 
-func executeMakeProxy(realMake, proxyName string, arguments []string) error {
-	return makeProxyCommand(realMake, proxyName, arguments...).Run()
+func executeMakeProxy(realMake, proxyName string, arguments, environment []string) error {
+	return makeProxyCommand(realMake, proxyName, arguments, environment).Run()
 }

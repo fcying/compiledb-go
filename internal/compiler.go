@@ -110,6 +110,22 @@ func isShellAssignment(argument string) bool {
 	return true
 }
 
+// Executable lookup uses native paths. Keep an already absolute Unix path
+// intact: filepath.Abs also cleans it, possibly changing the executable.
+func absoluteExecutablePath(filename string) (string, error) {
+	if runtime.GOOS != "windows" && filepath.IsAbs(filename) {
+		return filename, nil
+	}
+	return filepath.Abs(filename)
+}
+
+func joinExecutablePath(directory, name string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(directory, name)
+	}
+	return joinProcessPath(directory, name)
+}
+
 func compilerFullPath(compiler, workingDir string) string {
 	baseDir := filepath.FromSlash(workingDir)
 	if !filepath.IsAbs(baseDir) {
@@ -123,7 +139,7 @@ func compilerFullPath(compiler, workingDir string) string {
 	candidate := filepath.FromSlash(compiler)
 	if strings.ContainsAny(compiler, `/\`) {
 		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(baseDir, candidate)
+			candidate = joinExecutablePath(baseDir, candidate)
 		}
 		return findExecutable(candidate)
 	}
@@ -135,9 +151,10 @@ func compilerFullPath(compiler, workingDir string) string {
 			}
 			directory = baseDir
 		} else if !filepath.IsAbs(directory) {
-			directory = filepath.Join(baseDir, directory)
+			directory = joinExecutablePath(baseDir, directory)
 		}
-		if fullPath := findExecutable(filepath.Join(directory, compiler)); fullPath != "" {
+		fullPath := findExecutable(joinExecutablePath(directory, compiler))
+		if fullPath != "" {
 			return fullPath
 		}
 	}
@@ -194,7 +211,7 @@ func findExecutable(filename string) string {
 		if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 			continue
 		}
-		fullPath, err := filepath.Abs(candidate)
+		fullPath, err := absoluteExecutablePath(candidate)
 		if err == nil {
 			return fullPath
 		}
@@ -203,7 +220,7 @@ func findExecutable(filename string) string {
 }
 
 func compilerCacheIdentity(filename string) string {
-	absolute, err := filepath.Abs(filename)
+	absolute, err := absoluteExecutablePath(filename)
 	if err != nil {
 		absolute = filename
 	}
@@ -269,7 +286,7 @@ func compilerOptionTakesArgument(argument string) bool {
 		"-ivfsoverlay", "-vfsoverlay", "-working-directory", "-serialize-diagnostics",
 		"-iwithprefix", "-iwithprefixbefore", "-iwithsysroot", "-isystem", "-isystem-after", "-iquote",
 		"-stdlib++-isystem", "--config", "-imultilib", "-imultiarch", "-index-store-path", "-fdebug-compilation-dir",
-		"-F", "-iframework", "-iframeworkwithsysroot",
+		"-F", "-iframework", "-iframeworkwithsysroot", "-framework", "-weak_framework",
 		"-I", "-D", "-U", "-L", "-l", "-B", "-x", "-A", "-z", "-u", "-iapinotes-modules",
 		"-Xlinker", "-Xclang", "-Xassembler", "-Xpreprocessor", "-mllvm", "-mmlir", "-mthread-model",
 		"-fplugin", "-arch", "-march", "-mcpu", "-mtune", "-mabi", "-mfpu",
@@ -505,7 +522,7 @@ func isIgnoredPredefinedMacroProbeOptionWithArgument(argument string) bool {
 		"-serialize-diagnostics",
 		"-iwithprefix", "-iwithprefixbefore", "-iwithsysroot", "-isystem", "-isystem-after", "-iquote",
 		"-stdlib++-isystem", "--config", "-imultilib", "-imultiarch", "-index-store-path", "-fdebug-compilation-dir",
-		"-F", "-iframework", "-iframeworkwithsysroot",
+		"-F", "-iframework", "-iframeworkwithsysroot", "-framework", "-weak_framework",
 		"-I", "-D", "-U", "-L", "-l", "-x", "-A", "-z", "-u", "-iapinotes-modules", "-Xlinker", "-Xassembler":
 		return true
 	default:
@@ -583,7 +600,7 @@ func isUnsafePredefinedMacroProbeOption(argument string) bool {
 		strings.HasPrefix(argument, "-B") || strings.HasPrefix(argument, "-specs=") ||
 		strings.HasPrefix(argument, "-wrapper=") ||
 		strings.HasPrefix(argument, "-m") ||
-		strings.HasPrefix(argument, "-f") ||
+		strings.HasPrefix(argument, "-f") && argument != "-framework" ||
 		strings.HasPrefix(argument, "--cuda-gpu-arch=") ||
 		strings.HasPrefix(argument, "--cuda-") ||
 		strings.HasPrefix(argument, "--offload-") {

@@ -186,12 +186,23 @@ the working directory of each compiler command. To handle recipes containing
 `$(MAKE) --no-print-directory`, discovery temporarily uses an internal Make
 proxy that:
 
-- Removes `--no-print-directory` from recursive Make arguments.
-- Requests `--print-directory`.
+- Removes `--no-print-directory`, touch (`-t`), and question (`-q`) modes
+  from recursive Make arguments and from `MAKEFLAGS` and `GNUMAKEFLAGS`,
+  even when a recipe sets them explicitly.
+- Requests `--print-directory` and enforces a serialized dry run with `-B`,
+  so even up-to-date targets are discovered when a recipe clears `MAKEFLAGS`.
 - Delegates to the same resolved Make executable used by the top-level command.
 - Affects discovery only, never the real build.
 - Preserves explicit `MAKE` selection and `-e/--environment-overrides`
   semantics.
+
+Discovery runs with `LC_ALL=C` so Make prints English directory markers.
+The real build keeps the original locale. For saved logs, capture Make output
+with English directory markers as well.
+
+In `MAKEFLAGS` and `GNUMAKEFLAGS`, discovery rejects a bare `--` where an
+option requires a value (for example, `-f -- goal`). To pass a literal file
+named `--`, use `-f--` or `--file=--`.
 
 The proxy intercepts standard `$(MAKE)` recursion only. It cannot correct the
 following cases:
@@ -300,6 +311,14 @@ platform-appropriate `command` string instead:
 compiledb --command-style --parse build.log
 ```
 
+If an existing database cannot be read, the update stops without replacing it.
+Use `--overwrite` to skip reading it. An empty or malformed JSON file is still
+treated as an empty database.
+
+If Windows blocks replacement because another program has the database open,
+`compiledb` reports an error and leaves the old contents intact. Close the
+reader and retry.
+
 `--output -` writes JSON to stdout. Logs, parser diagnostics, and Make output
 are kept on stderr:
 
@@ -315,6 +334,11 @@ compiledb --exclude '^third_party/' make
 compiledb --full-path make
 compiledb --macros make
 ```
+
+If `-working-directory` changes the entry directory, relative executable paths
+such as `./toolchain/clang` are anchored to the original launch directory so
+the command still runs from the recorded directory. Bare names such as `clang`
+remain unchanged unless `--full-path` resolves them.
 
 `--macros/-m` invokes the compiler to collect predefined macros. The compiler
 must be available from its working directory or `PATH`. Unsafe or unsupported

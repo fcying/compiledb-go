@@ -3,10 +3,9 @@
 package internal
 
 import (
-	"os"
 	"syscall"
 )
 
-func executeMakeProxy(realMake, proxyName string, arguments []string) error {
-	return syscall.Exec(realMake, append([]string{proxyName}, arguments...), os.Environ())
+func executeMakeProxy(realMake, proxyName string, arguments, environment []string) error {
+	return syscall.Exec(realMake, append([]string{proxyName}, arguments...), environment)
 }

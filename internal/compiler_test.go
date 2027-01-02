@@ -190,6 +190,7 @@ func TestPredefinedMacroProbeConsumesIgnoredOptionOperands(t *testing.T) {
 		"linker":     {"gcc", "-Xlinker", "-m32", "-m64", "-c", "main.c"},
 		"output":     {"gcc", "-o", "-m32", "-m64", "-c", "main.c"},
 		"dependency": {"gcc", "-MF", "-m32", "-m64", "-c", "main.c"},
+		"frameworks": {"clang", "-framework", "-m32", "-weak_framework", "-m16", "-m64", "-c", "main.c"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			want := []string{"-m64", "-x", "c", "-dM", "-E", "-"}
@@ -538,6 +539,92 @@ func TestParseAddsAndCachesPredefinedMacrosByConfiguration(t *testing.T) {
 		addIndex := slices.Index(command.Arguments, "-DUSER=1")
 		if macroIndex < 0 || originalIndex <= macroIndex || undefIndex <= macroIndex || addIndex <= originalIndex {
 			t.Fatalf("unexpected macro precedence in arguments: %v", command.Arguments)
+		}
+	}
+}
+
+func TestParseMacroProbeResolvesCompilerBeforeWorkingDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses executable shell scripts")
+	}
+	project := t.TempDir()
+	src := filepath.Join(project, "src")
+	for dir, value := range map[string]string{project: "1", src: "2"} {
+		bin := filepath.Join(dir, "toolchain")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		script := "#!/bin/sh\necho '#define TOOLCHAIN " + value + "'\n"
+		if err := os.WriteFile(filepath.Join(bin, "clang"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(src, "main.c"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(project, "compile_commands.json")
+	tool := newTestTool(t, Config{
+		BuildDir: project, OutputFile: output, RegexCompile: RegexCompile, RegexFile: RegexFile,
+		Macros: true, FullPath: true,
+	})
+	tool.Parse([]string{"./toolchain/clang -working-directory src -c main.c"})
+
+	commands := readCompilerTestCommands(t, output)
+	compiler := hostPathToDatabasePath(filepath.Join(project, "toolchain", "clang"))
+	if len(commands) != 1 || commands[0].Directory != trackedPathToSlash(src) ||
+		commands[0].Arguments[0] != compiler || !slices.Contains(commands[0].Arguments, "-DTOOLCHAIN=1") {
+		t.Fatalf("macro probe and full path must use the launch directory: %#v", commands)
+	}
+}
+
+func TestCompilerReplayThroughSymlinkParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX symlinks and executable scripts")
+	}
+	root := t.TempDir()
+	build := filepath.Join(root, "build")
+	err := os.MkdirAll(filepath.Join(build, "debug"), 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = os.Symlink("build/debug", filepath.Join(root, "out"))
+	if err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	// The wrong, lexically cleaned executable exists too, so simply
+	// falling back to the original command cannot make the test pass.
+	driver := `#!/bin/sh
+case " $* " in
+  *" -dM "*) echo '#define RIGHT_DRIVER 1' ;;
+  *) test -f main.c && test "$1" = -DRIGHT_DRIVER=1 ;;
+esac
+`
+	for filename, contents := range map[string]string{
+		filepath.Join(root, "clang"):   "#!/bin/sh\nexit 42\n",
+		filepath.Join(build, "clang"):  driver,
+		filepath.Join(build, "main.c"): "int x;\n",
+	} {
+		err = os.WriteFile(filename, []byte(contents), 0o755)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, fullPath := range []bool{false, true} {
+		tool := newTestTool(t, Config{
+			BuildDir: root, OutputFile: filepath.Join(root, "db.json"), Overwrite: true,
+			RegexCompile: RegexCompile, RegexFile: RegexFile, Macros: true, FullPath: fullPath,
+		})
+		tool.Parse([]string{"out/../clang -working-directory out/.. -c main.c"})
+		entries := readCompilerTestCommands(t, tool.Config.OutputFile)
+		if len(entries) != 1 || !slices.Contains(entries[0].Arguments, "-DRIGHT_DRIVER=1") {
+			t.Fatalf("fullPath=%v: wrong macro source: %#v", fullPath, entries)
+		}
+		args := entries[0].Arguments
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Dir = entries[0].Directory
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("fullPath=%v: replay %q failed: %v: %s", fullPath, args, err, output)
 		}
 	}
 }

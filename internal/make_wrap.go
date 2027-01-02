@@ -81,11 +81,7 @@ func findMakeExecutable(filename string, searchPath bool) (string, error) {
 			}
 			continue
 		}
-		absolute, err := filepath.Abs(candidate)
-		if err != nil {
-			return "", err
-		}
-		return absolute, nil
+		return absoluteExecutablePath(candidate)
 	}
 	if firstError != nil {
 		return "", firstError
@@ -110,7 +106,7 @@ func resolveMakeExecutable(executable, workingDir string) (string, error) {
 	}
 	if strings.ContainsAny(executable, `/\`) {
 		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(baseDir, candidate)
+			candidate = joinExecutablePath(baseDir, candidate)
 		}
 		return findMakeExecutable(candidate, false)
 	}
@@ -122,9 +118,10 @@ func resolveMakeExecutable(executable, workingDir string) (string, error) {
 			}
 			directory = baseDir
 		} else if !filepath.IsAbs(directory) {
-			directory = filepath.Join(baseDir, directory)
+			directory = joinExecutablePath(baseDir, directory)
 		}
-		if fullPath, err := findMakeExecutable(filepath.Join(directory, executable), true); err == nil {
+		fullPath, err := findMakeExecutable(joinExecutablePath(directory, executable), true)
+		if err == nil {
 			return fullPath, nil
 		}
 	}
@@ -258,7 +255,7 @@ func loggerAtLevel(logger *logrus.Logger, level logrus.Level) *logrus.Logger {
 
 type discoveryResult struct {
 	status       int
-	parserStatus int
+	stdout       []byte
 	stopWatching func()
 }
 
@@ -280,31 +277,23 @@ func (t *Tool) runDiscoveryMake(cmd *exec.Cmd) discoveryResult {
 			err = writeErr
 		}
 	}
+	// A canceled relay may have stopped because stderr is full. Do not
+	// synchronously log another diagnostic to that same stream.
+	if t.operationContext().Err() != nil {
+		result.status = contextExitCode(t.operationContext())
+		return result
+	}
 	if err != nil && !reportMakeOutputError(t.Logger, err) {
-		if t.operationContext().Err() != nil {
-			result.status = contextExitCode(t.operationContext())
-		} else {
-			result.status = commandExitCode(err)
-		}
+		result.status = commandExitCode(err)
 		t.Logger.Errorf("dry-run make failed: %v", err)
 		return result
 	}
-
-	clone := *t
-	clone.makeDirectoryMarkers = true
-	if !t.Config.NoBuild {
-		clone.Logger = loggerAtLevel(t.Logger, logrus.ErrorLevel)
-	}
-	clone.parseBuildLog(scanBuildLogWithLimit(stdoutBuf.Bytes(), clone.physicalLineLimit()))
-	result.parserStatus = clone.StatusCode
+	result.stdout = stdoutBuf.Bytes()
 	return result
 }
 
 func (t *Tool) MakeWrap(args []string) {
-	buildArgs := append([]string(nil), args...)
-	dryRunArgs := discoveryMakeArguments(args)
-	usesStdin := makeUsesStdinMakefile(buildArgs) || makeUsesStdinMakefile(dryRunArgs) ||
-		makeEnvironmentUsesStdinMakefile(os.Environ())
+	usesStdin := makeUsesStdinMakefile(args) || makeEnvironmentUsesStdinMakefile(os.Environ())
 	var stdinData []byte
 	if usesStdin {
 		var err error
@@ -322,7 +311,7 @@ func (t *Tool) MakeWrap(args []string) {
 
 	var stopWatchingReal func()
 	if !t.Config.NoBuild {
-		cmd := t.makeCommand(buildArgs...)
+		cmd := t.makeCommand(args...)
 		if usesStdin {
 			cmd.Stdin = bytes.NewReader(stdinData)
 		}
@@ -355,20 +344,34 @@ func (t *Tool) MakeWrap(args []string) {
 		defer stopWatchingReal()
 	}
 
+	dryRunArgs, err := discoveryMakeArguments(args)
+	if err != nil {
+		t.StatusCode = 2
+		t.Logger.Errorf("invalid Make arguments: %v", err)
+		return
+	}
 	dryRunCmd := t.makeCommand(dryRunArgs...)
 	dryRunCmd.WaitDelay = makePipeWaitDelay
+	environment, err := discoveryMakeEnvironment(dryRunCmd.Environ())
+	if err != nil {
+		t.StatusCode = 2
+		t.Logger.Errorf("invalid Make environment: %v", err)
+		return
+	}
+	// GNU Make localizes directory markers. Only discovery needs C messages.
+	dryRunCmd.Env = append(environment, "LC_ALL=C")
 	cleanupProxy, proxyErr := configureDiscoveryMakeProxy(dryRunCmd)
 	if proxyErr != nil {
 		t.StatusCode = 1
 		t.Logger.Errorf("configure recursive Make discovery failed: %v", proxyErr)
 		return
 	}
-	defer cleanupProxy()
-	dryRunCmd.Env = discoveryMakeEnvironment(dryRunCmd.Environ())
 	if usesStdin {
 		dryRunCmd.Stdin = bytes.NewReader(stdinData)
 	}
 	discovery := t.runDiscoveryMake(dryRunCmd)
+	// Parsing and output can terminate the CLI on fatal errors.
+	cleanupProxy()
 	if discovery.stopWatching != nil {
 		defer discovery.stopWatching()
 	}
@@ -376,59 +379,51 @@ func (t *Tool) MakeWrap(args []string) {
 		t.StatusCode = discovery.status
 		return
 	}
-	if discovery.parserStatus != 0 {
-		t.StatusCode = discovery.parserStatus
+	clone := *t
+	clone.makeDirectoryMarkers = true
+	if !t.Config.NoBuild {
+		clone.Logger = loggerAtLevel(t.Logger, logrus.ErrorLevel)
 	}
+	clone.parseBuildLog(scanBuildLogWithLimit(discovery.stdout, clone.physicalLineLimit()))
+	t.StatusCode = clone.StatusCode
 }
 
-func discoveryMakeArguments(arguments []string) []string {
-	sanitized := sanitizeMakeArguments(arguments)
-	return insertMakeOptions(sanitized, "-Bnkw", "-j1", "--print-directory")
+func discoveryMakeArguments(arguments []string) ([]string, error) {
+	return sanitizeMakeArguments(arguments, false, "-Bnkw", "-j1", "--print-directory")
 }
 
-func sanitizeMakeArguments(arguments []string) []string {
-	sanitized := make([]string, 0, len(arguments)+6)
-	options := true
+func sanitizeMakeArguments(arguments []string, fromEnvironment bool, extra ...string) ([]string, error) {
+	sanitized := make([]string, 0, len(arguments)+len(extra))
 	for i := 0; i < len(arguments); i++ {
 		argument := arguments[i]
-		if options && argument == "--" {
-			options = false
-			sanitized = append(sanitized, argument)
+		// Only an unconsumed -- ends option parsing. Never insert discovery
+		// flags between an option and its operand, even if that operand is --.
+		if argument == "--" {
+			sanitized = append(sanitized, extra...)
+			return append(sanitized, arguments[i:]...), nil
+		}
+		if isConflictingLongMakeOption(argument) {
 			continue
 		}
-		if options {
-			if isConflictingLongMakeOption(argument) {
-				continue
-			}
-			if makeLongOptionTakesArgument(argument) && !strings.Contains(argument, "=") {
-				sanitized = append(sanitized, argument)
-				if i+1 < len(arguments) {
-					i++
-					sanitized = append(sanitized, arguments[i])
-				}
-				continue
-			}
-			var takesNext bool
-			argument, takesNext = removeMakeModeFlags(argument)
-			if argument != "" {
-				sanitized = append(sanitized, argument)
-			}
-			if takesNext && i+1 < len(arguments) {
-				i++
-				sanitized = append(sanitized, arguments[i])
-			}
-			if argument == "" || takesNext {
-				continue
-			}
+		argument, takesNext := removeMakeModeFlags(argument, "qtSphv")
+		if argument == "" {
+			continue
 		}
-		if !options {
-			sanitized = append(sanitized, argument)
+		sanitized = append(sanitized, argument)
+		if takesNext || makeLongOptionTakesArgument(argument) && !strings.Contains(argument, "=") {
+			// In MAKEFLAGS a bare -- separates options from goals and
+			// assignments. Reject an ambiguous operand before reordering.
+			if i+1 == len(arguments) || fromEnvironment && arguments[i+1] == "--" {
+				return nil, fmt.Errorf("missing operand for %s", argument)
+			}
+			i++
+			sanitized = append(sanitized, arguments[i])
 		}
 	}
-	return sanitized
+	return append(sanitized, extra...), nil
 }
 
-func removeMakeModeFlags(argument string) (string, bool) {
+func removeMakeModeFlags(argument, modes string) (string, bool) {
 	if len(argument) < 2 || argument[0] != '-' || argument[1] == '-' {
 		return argument, false
 	}
@@ -436,7 +431,7 @@ func removeMakeModeFlags(argument string) (string, bool) {
 	result.WriteByte('-')
 	for i := 1; i < len(argument); i++ {
 		option := argument[i]
-		if option == 'q' || option == 't' || option == 'S' || option == 'p' || option == 'h' || option == 'v' {
+		if strings.IndexByte(modes, option) >= 0 {
 			continue
 		}
 		result.WriteByte(option)
@@ -551,7 +546,10 @@ func makeUsesStdinMakefile(arguments []string) bool {
 		if name, ok := canonicalMakeLongOption(argument); ok && (name == "file" || name == "makefile") {
 			_, value, attached := strings.Cut(argument, "=")
 			if attached {
-				return value == "-"
+				if value == "-" {
+					return true
+				}
+				continue
 			}
 			if i+1 < len(arguments) {
 				i++
@@ -561,6 +559,10 @@ func makeUsesStdinMakefile(arguments []string) bool {
 			}
 			continue
 		}
+		if makeLongOptionTakesArgument(argument) && !strings.Contains(argument, "=") {
+			i++
+			continue
+		}
 		if len(argument) < 2 || argument[0] != '-' || argument[1] == '-' {
 			continue
 		}
@@ -568,7 +570,10 @@ func makeUsesStdinMakefile(arguments []string) bool {
 			option := argument[position]
 			if option == 'f' {
 				if position+1 < len(argument) {
-					return argument[position+1:] == "-"
+					if argument[position+1:] == "-" {
+						return true
+					}
+					break
 				}
 				if i+1 < len(arguments) {
 					i++
@@ -609,7 +614,7 @@ func makeEnvironmentUsesStdinMakefile(environment []string) bool {
 	return false
 }
 
-func discoveryMakeEnvironment(environment []string) []string {
+func discoveryMakeEnvironment(environment []string) ([]string, error) {
 	result := make([]string, 0, len(environment))
 	for _, value := range environment {
 		name, flags, ok := strings.Cut(value, "=")
@@ -621,11 +626,14 @@ func discoveryMakeEnvironment(environment []string) []string {
 		if len(arguments) > 0 && makeFlagHasImplicitCluster(arguments[0]) {
 			arguments[0] = "-" + arguments[0]
 		}
-		arguments = sanitizeMakeArguments(arguments)
+		arguments, err := sanitizeMakeArguments(arguments, true)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
+		}
 		arguments = reorderMakeFlagArguments(arguments)
 		result = append(result, name+"="+joinMakeFlagArguments(arguments))
 	}
-	return result
+	return result, nil
 }
 
 func splitMakeFlagArguments(value string) []string {
@@ -695,16 +703,19 @@ func reorderMakeFlagArguments(arguments []string) []string {
 }
 
 func makeOptionTakesFollowingArgument(argument string, remaining []string) bool {
+	if len(remaining) == 0 {
+		return false
+	}
 	if strings.HasPrefix(argument, "--") {
 		name, ok := canonicalMakeLongOption(argument)
 		if !ok || strings.Contains(argument, "=") {
 			return false
 		}
 		if name == "jobs" {
-			return len(remaining) > 0 && makeJobsOptionValue(remaining[0])
+			return makeJobsOptionValue(remaining[0])
 		}
 		if name == "load-average" || name == "max-load" {
-			return len(remaining) > 0 && makeLoadOptionValue(remaining[0])
+			return makeLoadOptionValue(remaining[0])
 		}
 		return makeLongOptionTakesArgument(argument)
 	}
@@ -716,7 +727,7 @@ func makeOptionTakesFollowingArgument(argument string, remaining []string) bool 
 			return index+1 == len(argument)
 		}
 		if strings.ContainsRune("jlO", rune(argument[index])) {
-			if index+1 != len(argument) || argument[index] == 'O' || len(remaining) == 0 {
+			if index+1 != len(argument) || argument[index] == 'O' {
 				return false
 			}
 			if argument[index] == 'j' {
@@ -768,18 +779,4 @@ func joinMakeFlagArguments(arguments []string) string {
 		quoted = append(quoted, value.String())
 	}
 	return strings.Join(quoted, " ")
-}
-
-func insertMakeOptions(arguments []string, options ...string) []string {
-	insertAt := len(arguments)
-	for i, argument := range arguments {
-		if argument == "--" {
-			insertAt = i
-			break
-		}
-	}
-	result := make([]string, 0, len(arguments)+len(options))
-	result = append(result, arguments[:insertAt]...)
-	result = append(result, options...)
-	return append(result, arguments[insertAt:]...)
 }

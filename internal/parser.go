@@ -350,7 +350,9 @@ func mergeLogicalLines(lines []buildLogLine) []logicalLine {
 		}
 
 		builder.WriteString(content)
-		if text := strings.TrimSpace(builder.String()); text != "" {
+		// The last space can be escaped and part of a shell argument.
+		text := builder.String()
+		if strings.TrimSpace(text) != "" {
 			start := index + 1
 			if continuationStart != 0 {
 				start = continuationStart
@@ -682,8 +684,47 @@ func splitMakeCommand(line string) ([]string, bool) {
 	return arguments, true
 }
 
-func makeCommandDirectory(line, workingDir string) (string, bool) {
+func splitTrackedCommand(line, workingDir string) ([]string, bool) {
 	arguments, ok := splitMakeCommand(line)
+	if !ok || !strings.Contains(line, `\`) || runtime.GOOS == "windows" || isExplicitWindowsAbsolutePath(workingDir) {
+		return arguments, ok
+	}
+	index := shellExecutableIndex(arguments)
+	if index == len(arguments) {
+		return arguments, true
+	}
+	name := arguments[index]
+	makeCommand := isMakeExecutable(name)
+	if executableBase(name) == "mingw32-make" || !makeCommand && name != "cd" && executableBase(name) != "mkdir" {
+		return arguments, true
+	}
+
+	// Use shell quoting for POSIX directory operands, but keep Windows separators
+	// once an absolute Windows path establishes the context for subsequent -C's.
+	posix, err := splitShellArguments(line)
+	if err != nil || len(posix) != len(arguments) {
+		return arguments, false
+	}
+	for i := index + 1; i < len(arguments); i++ {
+		value := arguments[i]
+		if makeCommand {
+			spec := classifyMakeArgument(value)
+			if spec.directory && spec.valueInline {
+				value = spec.inlineValue
+			}
+			if isRawWindowsAbsolutePathToken(value) && (spec.directory || classifyMakeArgument(arguments[i-1]).directory) {
+				break
+			}
+		}
+		if !isRawWindowsAbsolutePathToken(value) {
+			arguments[i] = posix[i]
+		}
+	}
+	return arguments, true
+}
+
+func makeCommandDirectory(line, workingDir string) (string, bool) {
+	arguments, ok := splitTrackedCommand(line, workingDir)
 	if !ok {
 		return "", false
 	}
@@ -727,7 +768,11 @@ func makeCommandDirectoryFromArguments(arguments []string, workingDir string) (s
 			return "", false
 		}
 		windowsContext = windowsContext || isExplicitWindowsAbsolutePath(value)
-		directory = joinTrackedPathWithWindowsMode(directory, value, windowsContext)
+		if windowsContext {
+			directory = joinTrackedPathWithWindowsMode(directory, value, true)
+		} else {
+			directory = joinProcessPath(directory, value)
+		}
 		found = true
 	}
 	return directory, found
@@ -850,7 +895,7 @@ func (t *Tool) expandNextNestedCommand(line, workingDir string) (string, bool, b
 			escaped = true
 			continue
 		}
-		if character == '\'' {
+		if character == '\'' && quote == 0 {
 			quote = character
 			continue
 		}
@@ -1086,13 +1131,13 @@ func defaultCompilerStart(arguments []string, workingDir string) defaultCompiler
 				if index+1 >= len(arguments) {
 					return defaultCompilerLocation{}
 				}
-				launcherWorkingDir = joinTrackedPath(launcherWorkingDir, arguments[index+1])
+				launcherWorkingDir = joinProcessPath(launcherWorkingDir, arguments[index+1])
 				index += 2
 			case strings.HasPrefix(argument, "-C") && len(argument) > 2:
-				launcherWorkingDir = joinTrackedPath(launcherWorkingDir, argument[2:])
+				launcherWorkingDir = joinProcessPath(launcherWorkingDir, argument[2:])
 				index++
 			case strings.HasPrefix(argument, "--chdir="):
-				launcherWorkingDir = joinTrackedPath(launcherWorkingDir, strings.TrimPrefix(argument, "--chdir="))
+				launcherWorkingDir = joinProcessPath(launcherWorkingDir, strings.TrimPrefix(argument, "--chdir="))
 				index++
 			case argument == "-u" || argument == "--unset":
 				if index+1 >= len(arguments) {
@@ -1292,13 +1337,13 @@ func applyCompilerWorkingDirectory(arguments []string, invocation compilerInvoca
 			continue
 		}
 		if argument == "-working-directory" && i+1 < len(arguments) {
-			directory = joinTrackedPath(workingDir, arguments[i+1])
+			directory = joinProcessPath(workingDir, arguments[i+1])
 			arguments[i+1] = directory
 			i++
 			continue
 		}
 		if value, ok := strings.CutPrefix(argument, "-working-directory="); ok {
-			directory = joinTrackedPath(workingDir, value)
+			directory = joinProcessPath(workingDir, value)
 			arguments[i] = "-working-directory=" + directory
 			continue
 		}
@@ -1420,15 +1465,7 @@ func (t *Tool) processCompileCommand(command string, workingDir string, line int
 			continue
 		}
 		if !t.Config.NoStrict {
-			fileFullPath := sourceFile
-			windowsContext := runtime.GOOS == "windows" || isExplicitWindowsAbsolutePath(entryDirectory) || isExplicitWindowsAbsolutePath(sourceFile)
-			normalizedSource := sourceFile
-			if windowsContext {
-				normalizedSource = windowsPathToSlash(normalizedSource)
-			}
-			if !strings.HasPrefix(normalizedSource, "/") && !(windowsContext && isExplicitWindowsAbsolutePath(normalizedSource)) {
-				fileFullPath = joinTrackedPathWithWindowsMode(entryDirectory, sourceFile, windowsContext)
-			}
+			fileFullPath := joinProcessPath(entryDirectory, sourceFile)
 			if err := strictSourceFile(fileFullPath); err != nil {
 				t.Logger.Warnf("skip source %s: %v", fileFullPath, err)
 				continue
@@ -1442,7 +1479,7 @@ func (t *Tool) processCompileCommand(command string, workingDir string, line int
 	}
 
 	if t.Config.Macros && len(files) == 1 && !multipleSources && invocation.probeDisabled == "" {
-		macros := t.getPredefinedMacros(compilerArguments(arguments, invocation), files[0], entryDirectory)
+		macros := t.getPredefinedMacros(compilerArguments(arguments, invocation), files[0], compilerWorkingDir)
 		withMacros := make([]string, 0, len(arguments)+len(macros))
 		withMacros = append(withMacros, arguments[:invocation.optionsStart]...)
 		withMacros = append(withMacros, macros...)
@@ -1459,6 +1496,18 @@ func (t *Tool) processCompileCommand(command string, workingDir string, line int
 		compileFullPath := compilerFullPath(arguments[invocation.compilerIndex], compilerWorkingDir)
 		if compileFullPath != "" {
 			arguments[invocation.compilerIndex] = hostPathToDatabasePath(compileFullPath)
+		}
+	}
+	if entryDirectory != compilerWorkingDir {
+		// The driver and wrappers run before -working-directory takes effect.
+		// Anchor explicit relative paths even for logs from another host.
+		for i, executable := range arguments[:invocation.optionsStart] {
+			if isCCacheConfigAssignment(executable) || isCompilationDatabaseAbsolutePath(executable) {
+				continue
+			}
+			if strings.ContainsAny(executable, `/\`) {
+				arguments[i] = joinProcessPath(compilerWorkingDir, executable)
+			}
 		}
 	}
 	if responseFilesExpanded {
@@ -1582,7 +1631,7 @@ func (t *Tool) parseBuildLog(buildLog []buildLogLine) {
 			continue
 		}
 
-		if checkingMake.MatchString(line) {
+		if checkingMake.MatchString(strings.TrimSpace(line)) {
 			continue
 		}
 		if commandListErr != nil {
@@ -1605,7 +1654,7 @@ func (t *Tool) parseBuildLog(buildLog []buildLogLine) {
 		pendingMakeSafe := false
 		pendingMakeGeneration := 0
 		summarizeCommand := func(commandText, commandName string, staticName bool) shellCommandSummary {
-			arguments, ok := splitMakeCommand(commandText)
+			arguments, ok := splitTrackedCommand(commandText, lineWorkingDir)
 			if !ok {
 				return shellCommandSummary{statuses: shellStatusEither, changesState: true}
 			}
@@ -1701,7 +1750,7 @@ func (t *Tool) parseBuildLog(buildLog []buildLogLine) {
 					return failureResult()
 				}
 			}
-			arguments, ok := splitMakeCommand(commandText)
+			arguments, ok := splitTrackedCommand(commandText, lineWorkingDir)
 			if !ok {
 				commandIndex := shellExecutableIndex(arguments)
 				if commandIndex < len(arguments) && arguments[commandIndex] == "cd" ||

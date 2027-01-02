@@ -17,7 +17,7 @@ import (
 	"github.com/urfave/cli/v2"
 )
 
-var Version = "v1.7.2"
+var Version = "v1.7.3"
 
 const encodingEnvVar = "COMPILEDB_ENCODING"
 

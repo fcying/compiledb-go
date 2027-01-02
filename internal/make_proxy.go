@@ -26,7 +26,14 @@ func init() {
 	if len(os.Args) == 2 && os.Args[1] == makeProxyCheckArgument && makeProxyCheckInvocation(proxyPath) {
 		os.Exit(0)
 	}
-	err := executeMakeProxy(realMake, proxyPath, recursiveMakeArguments(os.Args[1:]))
+	// A recursive recipe can replace either flags variable after the parent
+	// Make process has started. Sanitize the environment at each invocation.
+	environment, err := discoveryMakeEnvironment(os.Environ())
+	if err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "compiledb make proxy: invalid Make environment: %v\n", err)
+		os.Exit(2)
+	}
+	err = executeMakeProxy(realMake, proxyPath, recursiveMakeArguments(os.Args[1:]), environment)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
@@ -42,28 +49,43 @@ func init() {
 }
 
 func recursiveMakeArguments(arguments []string) []string {
-	result := make([]string, 1, len(arguments)+1)
-	result[0] = "--print-directory"
-	options := true
+	// Recursive recipes run even under -n and may clear MAKEFLAGS.
+	result := make([]string, 0, len(arguments)+3)
+	result = append(result, "--print-directory", "-Bn")
 	for index := 0; index < len(arguments); index++ {
 		argument := arguments[index]
-		if options && argument == "--" {
-			options = false
-			result = append(result, argument)
-			continue
+		if argument == "--" {
+			result = append(result, "-j1")
+			return append(result, arguments[index:]...)
 		}
-		if options && !strings.Contains(argument, "=") {
-			if name, ok := canonicalMakeLongOption(argument); ok && name == "no-print-directory" {
+		if strings.HasPrefix(argument, "--") && !strings.Contains(argument, "=") {
+			name, _ := canonicalMakeLongOption(argument)
+			switch name {
+			case "no-print-directory", "touch", "question":
+				continue
+			}
+		} else if len(argument) > 1 && argument[0] == '-' && argument[1] != '-' {
+			// Strip conflicting modes, not their letters in option operands.
+			// Keep informational requests such as $(MAKE) -v intact.
+			argument, _ = removeMakeModeFlags(argument, "qt")
+			if argument == "" {
 				continue
 			}
 		}
 		result = append(result, argument)
-		if options && makeOptionTakesFollowingArgument(argument, arguments[index+1:]) && index+1 < len(arguments) {
+		if index+1 == len(arguments) {
+			spec := classifyMakeArgument(argument)
+			if spec.valueMode == makeOptionArgumentRequired && !spec.valueInline {
+				// Let Make diagnose the missing operand instead of consuming -j1.
+				return result
+			}
+		}
+		if makeOptionTakesFollowingArgument(argument, arguments[index+1:]) {
 			index++
 			result = append(result, arguments[index])
 		}
 	}
-	return result
+	return append(result, "-j1")
 }
 
 func discoveryMakeProxyEnvironment(environment []string, proxyPath string) []string {
@@ -279,13 +301,13 @@ func readMakeProxyMetadata(filename string) (string, bool) {
 	return string(metadata), true
 }
 
-func makeProxyCommand(realMake, proxyName string, arguments ...string) *exec.Cmd {
+func makeProxyCommand(realMake, proxyName string, arguments, environment []string) *exec.Cmd {
 	command := exec.Command(realMake, arguments...)
 	command.Args[0] = proxyName
 	command.Stdin = os.Stdin
 	command.Stdout = os.Stdout
 	command.Stderr = os.Stderr
-	command.Env = os.Environ()
+	command.Env = environment
 	return command
 }
 
