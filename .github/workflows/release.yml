@@ -1,9 +1,10 @@
 name: release
 
 on:
+  # dev updates are covered by pull_request only while a PR is open.
   pull_request:
   push:
-    branches: [ main, dev ]
+    branches: [ main ]
   workflow_dispatch:
 
 defaults:
@@ -12,11 +13,6 @@ defaults:
 
 jobs:
   prepare:
-    # Push CI already builds this repository's dev branch and updates the release draft.
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.head.repo.full_name != github.repository ||
-      github.head_ref != 'dev' || github.base_ref != 'main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -207,7 +203,11 @@ jobs:
 
   release:
     needs: [ prepare, linux-amd64, linux-arm64, windows-amd64, darwin-arm64 ]
-    if: ${{ github.event_name != 'pull_request' }}
+    # Only this repository's dev -> main PR can refresh the development draft.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.head_ref == 'dev' && github.base_ref == 'main')
     runs-on: ubuntu-latest
     permissions:
       contents: write
